@@ -448,7 +448,7 @@ class KitHandler(http.server.SimpleHTTPRequestHandler):
                 image_indices = [] # Indices of N.png in main folder
                 thumb_pattern = re.compile(r"^thumb_(\d+)\.(png|webp)$", re.IGNORECASE)
                 image_pattern = re.compile(r"^(\d+)\.(png|webp)$", re.IGNORECASE)
-                nav_pattern = re.compile(r"^nav\.(png|webp)$", re.IGNORECASE)
+                nav_pattern = re.compile(r"^nav\.(png|webp|jpg|jpeg|gif)$", re.IGNORECASE)
                 colors = []
                 try:
                     with os.scandir(entry_path) as it:

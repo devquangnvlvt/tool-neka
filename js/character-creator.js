@@ -980,9 +980,9 @@ async function loadKitStructure(preserveSelection = false) {
               `;
       }
 
-      // Missing Nav Warnings
+      // Missing Nav Warnings (only when backend explicitly returns has_nav === false)
       const missingNavFolders = result.parts
-        .filter((p) => !p.has_nav)
+        .filter((p) => p.has_nav === false)
         .map((p) => p.folder);
       if (missingNavFolders.length > 0) {
         warningHtml += `
@@ -1574,7 +1574,7 @@ async function loadItems(part) {
   const updatePartWarning = () => {
     if (partWarning) {
       const msgs = [];
-      if (!part.has_nav) {
+      if (part.has_nav === false) {
         msgs.push("⚠️ Bộ phận này chưa có file <strong>nav.png / nav.webp</strong>!");
       }
       if (failedCount > 0) {
@@ -3523,6 +3523,9 @@ async function uploadNavFile(input) {
       });
       const result = await response.json();
       if (result.success) {
+        if (currentPart && currentPart.part) {
+          currentPart.part.has_nav = true;
+        }
         showFolderFiles();
       } else {
         alert("Lỗi: " + result.message);
