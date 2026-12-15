@@ -224,6 +224,7 @@ class KitHandler(http.server.SimpleHTTPRequestHandler):
             '/api/download_kit': self.handle_download_kit,
             '/api/check_progress': self.handle_check_progress,
             '/api/create_nav': self.handle_create_nav,
+            '/api/auto_create_navs': self.handle_auto_create_navs,
             '/api/batch_delete_reorder': self.handle_batch_delete_reorder,
             '/api/crop_batch_thumbs': self.handle_crop_batch_thumbs,
             '/api/batch_merge_layers': self.handle_batch_merge_layers,
@@ -442,16 +443,19 @@ class KitHandler(http.server.SimpleHTTPRequestHandler):
                 except Exception as e:
                     print(f"Error processing metadata for {entry}: {e}")
 
+                has_nav = False
                 item_indices = []
                 image_indices = [] # Indices of N.png in main folder
-                thumb_pattern = re.compile(r"^thumb_(\d+)\.(png|webp)$")
-                image_pattern = re.compile(r"^(\d+)\.(png|webp)$")
+                thumb_pattern = re.compile(r"^thumb_(\d+)\.(png|webp)$", re.IGNORECASE)
+                image_pattern = re.compile(r"^(\d+)\.(png|webp)$", re.IGNORECASE)
+                nav_pattern = re.compile(r"^nav\.(png|webp)$", re.IGNORECASE)
                 colors = []
                 try:
                     with os.scandir(entry_path) as it:
                         for entry_file in it:
                             if entry_file.is_file():
                                 fname = entry_file.name
+                                if nav_pattern.match(fname): has_nav = True
                                 m_thumb = thumb_pattern.match(fname)
                                 if m_thumb: item_indices.append(int(m_thumb.group(1)))
                                 m_img = image_pattern.match(fname)
@@ -481,6 +485,11 @@ class KitHandler(http.server.SimpleHTTPRequestHandler):
 
                 num_items = max(expected_num_items, max(image_indices) if image_indices else 0, max(item_indices) if item_indices else 0, color_max_items)
                 
+                missing_thumbs = []
+                if num_items > 0:
+                    thumb_set = set(item_indices)
+                    missing_thumbs = [i for i in range(1, num_items + 1) if i not in thumb_set]
+                
                 missing_images = []
                 if not colors and image_indices:
                     max_img = max(image_indices)
@@ -490,7 +499,22 @@ class KitHandler(http.server.SimpleHTTPRequestHandler):
 
                 color_gaps = {}
                 color_image_counts = {}
+                invalid_colors = []
+                duplicate_colors = []
                 if colors:
+                    strict_hex_pattern = re.compile(r"^[0-9A-Fa-f]{6}$")
+                    prefix_hex_pattern = re.compile(r"^([0-9A-Fa-f]{6})")
+                    hex_counts = {}
+                    for sub in colors:
+                        if sub not in ("items_merged", "cache_blobs"):
+                            if not strict_hex_pattern.match(sub):
+                                invalid_colors.append(sub)
+                            pm = prefix_hex_pattern.match(sub)
+                            if pm:
+                                base_hex = pm.group(1).upper()
+                                hex_counts[base_hex] = hex_counts.get(base_hex, 0) + 1
+                    duplicate_colors = [hx for hx, cnt in hex_counts.items() if cnt > 1]
+
                     for sub in colors:
                         sub_path = os.path.join(entry_path, sub)
                         sub_indices = []
@@ -511,12 +535,16 @@ class KitHandler(http.server.SimpleHTTPRequestHandler):
                     "folder": entry,
                     "display_name": entry, # Use full entry name
                     "items_count": num_items,
+                    "has_nav": has_nav,
+                    "missing_thumbs": missing_thumbs,
                     "colors": colors,
                     "is_separated": entry in separated_folders,
                     "has_colors": len(colors) > 0,
                     "missing_images": missing_images,
                     "color_gaps": color_gaps,
                     "color_image_counts": color_image_counts,
+                    "invalid_colors": invalid_colors,
+                    "duplicate_colors": duplicate_colors,
                     "item_layer_counts": item_layer_counts
                 })
 
@@ -1015,6 +1043,104 @@ class KitHandler(http.server.SimpleHTTPRequestHandler):
 
         except Exception as e:
             self.send_api_response(False, f"Lỗi khi tạo nav: {str(e)}")
+
+    def handle_auto_create_navs(self, data):
+        kit_folder = data.get('kit')
+        if not kit_folder or not validate_id(kit_folder):
+            return self.send_api_response(False, "Invalid kit parameter")
+
+        kit_path = safe_join(DATA_DIR, kit_folder)
+        if not os.path.exists(kit_path):
+            return self.send_api_response(False, "Kit not found")
+
+        created_count = 0
+        skipped_count = 0
+        failed_folders = []
+
+        folders_to_scan = []
+        for entry in sorted(os.listdir(kit_path), key=natural_sort_key):
+            if re.match(r"^\d+-\d+(?:-.*)?$", entry) and os.path.isdir(os.path.join(kit_path, entry)):
+                folders_to_scan.append(entry)
+
+        image_pattern = re.compile(r"^(\d+)\.(png|webp)$", re.IGNORECASE)
+        thumb_pattern = re.compile(r"^thumb_(\d+)\.(png|webp)$", re.IGNORECASE)
+
+        for folder_name in folders_to_scan:
+            part_path = os.path.join(kit_path, folder_name)
+            source_path = None
+            source_filename = None
+
+            # 1. Prioritize thumb_N in root (smallest N, e.g. thumb_1.png)
+            root_thumbs = []
+            root_images = []
+            color_dirs = []
+            try:
+                for item in os.listdir(part_path):
+                    item_path = os.path.join(part_path, item)
+                    if os.path.isfile(item_path):
+                        mt = thumb_pattern.match(item)
+                        if mt:
+                            root_thumbs.append((int(mt.group(1)), item))
+                        mi = image_pattern.match(item)
+                        if mi:
+                            root_images.append((int(mi.group(1)), item))
+                    elif os.path.isdir(item_path) and item not in ["cache_blobs", "items_merged"]:
+                        color_dirs.append(item)
+            except Exception:
+                failed_folders.append(folder_name)
+                continue
+
+            if root_thumbs:
+                root_thumbs.sort(key=lambda x: x[0])
+                source_filename = root_thumbs[0][1]
+                source_path = os.path.join(part_path, source_filename)
+            elif root_images:
+                root_images.sort(key=lambda x: x[0])
+                source_filename = root_images[0][1]
+                source_path = os.path.join(part_path, source_filename)
+            else:
+                # 2. Fallback to first image in color subfolders
+                for color_dir in sorted(color_dirs, key=natural_sort_key):
+                    sub_path = os.path.join(part_path, color_dir)
+                    sub_images = []
+                    try:
+                        for sub_item in os.listdir(sub_path):
+                            if os.path.isfile(os.path.join(sub_path, sub_item)):
+                                mi = image_pattern.match(sub_item)
+                                if mi:
+                                    sub_images.append((int(mi.group(1)), sub_item))
+                    except Exception:
+                        continue
+                    if sub_images:
+                        sub_images.sort(key=lambda x: x[0])
+                        source_filename = sub_images[0][1]
+                        source_path = os.path.join(sub_path, source_filename)
+                        break
+
+            if not source_path or not os.path.exists(source_path):
+                skipped_count += 1
+                continue
+
+            try:
+                ext = os.path.splitext(source_filename)[1].lower()
+                target_filename = f"nav{ext}"
+                target_path = os.path.join(part_path, target_filename)
+                shutil.copy2(source_path, target_path)
+                created_count += 1
+            except Exception as e:
+                print(f"Error creating nav for {folder_name}: {e}")
+                failed_folders.append(folder_name)
+
+        return self.send_api_response(
+            True,
+            f"Đã tạo Nav cho {created_count}/{len(folders_to_scan)} bộ phận (bỏ qua {skipped_count} bộ phận không có ảnh).",
+            {
+                "created": created_count,
+                "skipped": skipped_count,
+                "total": len(folders_to_scan),
+                "failed": failed_folders,
+            }
+        )
 
     def handle_delete_file(self, data):
         kit_folder = data.get('kit')
@@ -2762,15 +2888,17 @@ class KitHandler(http.server.SimpleHTTPRequestHandler):
         # Scan folders
         folders_to_scan = []
         target_folder = data.get('folder')
+        overwrite = bool(data.get('overwrite', False))
         
         if target_folder:
-            if os.path.isdir(os.path.join(kit_path, target_folder)):
+            target_path = safe_join(kit_path, target_folder)
+            if os.path.isdir(target_path):
                 folders_to_scan.append(target_folder)
             else:
                 return self.send_api_response(False, f"Folder {target_folder} not found in kit")
         else:
-            # Original logic: Scan all folders X-Y
-            for entry in os.listdir(kit_path):
+            # Scan all folders X-Y
+            for entry in sorted(os.listdir(kit_path), key=natural_sort_key):
                 if re.match(r"^\d+-\d+(?:-.*)?$", entry) and os.path.isdir(os.path.join(kit_path, entry)):
                     folders_to_scan.append(entry)
         
@@ -2781,41 +2909,38 @@ class KitHandler(http.server.SimpleHTTPRequestHandler):
             folder_created = 0
             folder_skipped = 0
             
-            # Find all image files number.png (recursively in subfolders)
-            # We want to map "1" -> "path/to/1.png"
-            # If multiple exist (different colors), we just pick the first one we find to make the thumb.
-            
+            # Find all image files number.png/webp (root first, then sorted color subfolders)
             found_images = {} # number -> full_path
             
-            # Walk the directory
             for root, dirs, files in os.walk(entry_path):
-                for filename in files:
-                    # Check for N.png or N.webp
+                dirs[:] = sorted(
+                    [d for d in dirs if not d.startswith('.') and d not in ('items_merged', 'cache_blobs')],
+                    key=natural_sort_key
+                )
+                for filename in sorted(files, key=natural_sort_key):
                     match = re.match(r"^(\d+)\.(png|webp)$", filename, re.IGNORECASE)
                     if match:
                         num = match.group(1)
-                        # If we haven't found a source for this number yet, record it
-                        # Prioritize root images? os.walk yields root first, so yes.
                         if num not in found_images:
                             found_images[num] = os.path.join(root, filename)
 
             # Now process the found images
             for num, source_path in found_images.items():
-                thumb_name = f"thumb_{num}.png" # Thumbs are always PNG
+                thumb_name = f"thumb_{num}.png"
                 thumb_path = os.path.join(entry_path, thumb_name)
+                thumb_webp_path = os.path.join(entry_path, f"thumb_{num}.webp")
                 
                 results["total_images"] += 1
+
+                # Skip if thumbnail already exists (unless overwrite=True)
+                if not overwrite and (os.path.exists(thumb_path) or os.path.exists(thumb_webp_path)):
+                    folder_skipped += 1
+                    results["skipped_thumbs"] += 1
+                    continue
                 
                 # Create thumbnail
                 try:
                     with Image.open(source_path) as img:
-                        # Standardize to 1436x1902 to ensure consistent item sizes in thumbnails
-                        # (Matches the main canvas stretching behavior)
-                        std_w, std_h = 1436, 1902
-                        if img.width != std_w or img.height != std_h:
-                            # Use LANCZOS for high-quality down/up scaling
-                            img = img.resize((std_w, std_h), Image.LANCZOS)
-                        
                         img = img.resize((200, 200), Image.LANCZOS)
                         img.save(thumb_path)
                     folder_created += 1

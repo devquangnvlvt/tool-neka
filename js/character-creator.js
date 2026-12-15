@@ -980,6 +980,89 @@ async function loadKitStructure(preserveSelection = false) {
               `;
       }
 
+      // Missing Nav Warnings
+      const missingNavFolders = result.parts
+        .filter((p) => !p.has_nav)
+        .map((p) => p.folder);
+      if (missingNavFolders.length > 0) {
+        warningHtml += `
+                  <div style="margin-top:10px; padding-top:10px; border-top:1px solid #ffe0b2;">
+                      <strong>⚠️ THIẾU NAV (${missingNavFolders.length} bộ phận chưa có nav.png/webp):</strong><br>
+                      ${missingNavFolders.slice(0, 15).map((f) => `<strong>${f}</strong>`).join(", ")}
+                      ${missingNavFolders.length > 15 ? ` ... và ${missingNavFolders.length - 15} bộ phận khác.` : ""}
+                  </div>
+              `;
+      }
+
+      // Missing Thumbnails (thumb_*) Warnings
+      const missingThumbWarnings = [];
+      result.parts.forEach((p) => {
+        if (p.missing_thumbs && p.missing_thumbs.length > 0) {
+          if (p.items_count > 0 && p.missing_thumbs.length >= p.items_count) {
+            missingThumbWarnings.push(
+              `Folder <strong>${p.folder}</strong> thiếu toàn bộ thumbnail (${p.items_count} thumb_*)`,
+            );
+          } else {
+            const listStr = p.missing_thumbs.slice(0, 10).join(", ");
+            const moreStr =
+              p.missing_thumbs.length > 10
+                ? ` ... (+${p.missing_thumbs.length - 10})`
+                : "";
+            missingThumbWarnings.push(
+              `Folder <strong>${p.folder}</strong> thiếu thumb_: ${listStr}${moreStr}`,
+            );
+          }
+        }
+      });
+
+      if (missingThumbWarnings.length > 0) {
+        warningHtml += `
+                  <div style="margin-top:10px; padding-top:10px; border-top:1px solid #ffe0b2;">
+                      <strong>⚠️ THIẾU THUMBNAIL (thumb_*):</strong><br>
+                      ${missingThumbWarnings.slice(0, 10).join("<br>")}
+                      ${missingThumbWarnings.length > 10 ? `<br>... và ${missingThumbWarnings.length - 10} bộ phận khác.` : ""}
+                  </div>
+              `;
+      }
+
+      // Invalid Color Folder Name Warnings
+      const invalidColorWarnings = [];
+      result.parts.forEach((p) => {
+        if (p.invalid_colors && p.invalid_colors.length > 0) {
+          invalidColorWarnings.push(
+            `Folder <strong>${p.folder}</strong>: ${p.invalid_colors.join(", ")}`,
+          );
+        }
+      });
+      if (invalidColorWarnings.length > 0) {
+        warningHtml += `
+                  <div style="margin-top:10px; padding-top:10px; border-top:1px solid #ffe0b2;">
+                      <strong>🎨 MÃ MÀU SAI ĐỊNH DẠNG (HEX):</strong><br>
+                      ${invalidColorWarnings.slice(0, 10).join("<br>")}
+                      ${invalidColorWarnings.length > 10 ? `<br>... và ${invalidColorWarnings.length - 10} bộ phận khác.` : ""}
+                  </div>
+              `;
+      }
+
+      // Duplicate Color Code Warnings across Kit
+      const dupColorWarnings = [];
+      result.parts.forEach((p) => {
+        if (p.duplicate_colors && p.duplicate_colors.length > 0) {
+          dupColorWarnings.push(
+            `Folder <strong>${p.folder}</strong> trùng mã: ${p.duplicate_colors.join(", ")}`,
+          );
+        }
+      });
+      if (dupColorWarnings.length > 0) {
+        warningHtml += `
+                  <div style="margin-top:10px; padding-top:10px; border-top:1px solid #ffe0b2;">
+                      <strong>🎨 TRÙNG MÃ MÀU TRONG BỘ PHẬN:</strong><br>
+                      ${dupColorWarnings.slice(0, 10).join("<br>")}
+                      ${dupColorWarnings.length > 10 ? `<br>... và ${dupColorWarnings.length - 10} bộ phận khác.` : ""}
+                  </div>
+              `;
+      }
+
       if (warningHtml) {
         warningBox.style.display = "block";
         warningBox.innerHTML = warningHtml;
@@ -1490,14 +1573,22 @@ async function loadItems(part) {
 
   const updatePartWarning = () => {
     if (partWarning) {
+      const msgs = [];
+      if (!part.has_nav) {
+        msgs.push("⚠️ Bộ phận này chưa có file <strong>nav.png / nav.webp</strong>!");
+      }
       if (failedCount > 0) {
-        partWarning.innerHTML = `⚠️ Phát hiện <strong>${failedCount}</strong> item thiếu thumbnail trong bộ phận này!`;
+        msgs.push(`⚠️ Phát hiện <strong>${failedCount}</strong> item thiếu thumbnail (<code>thumb_*</code>) trong bộ phận này!`);
+      }
+      if (msgs.length > 0) {
+        partWarning.innerHTML = msgs.join("<br>");
         partWarning.style.display = "block";
       } else {
         partWarning.style.display = "none";
       }
     }
   };
+  updatePartWarning();
 
   // Add "None" option
   const noneDiv = document.createElement("div");
@@ -1686,6 +1777,15 @@ async function loadColors(part) {
     warning.innerHTML =
       " <span>Phát hiện mã màu trùng lặp trong bộ phận này</span>";
     colorGrid.appendChild(warning);
+  }
+
+  if (part.invalid_colors && part.invalid_colors.length > 0) {
+    const invalidWarn = document.createElement("div");
+    invalidWarn.id = "invalid-color-warning";
+    invalidWarn.style.cssText =
+      "width: 100%; background: #fff3cd; color: #d84315; border: 1px solid #ffe69c; padding: 8px 10px; border-radius: 6px; margin-bottom: 8px; font-size: 12px;";
+    invalidWarn.innerHTML = `⚠️ Tên folder màu sai định dạng HEX: <strong>${part.invalid_colors.join(", ")}</strong>`;
+    colorGrid.appendChild(invalidWarn);
   }
 
   // Check for missing images (Consistency Check)
@@ -4351,7 +4451,6 @@ window.addEventListener("keydown", (e) => {
       case "X":
         resetAllLayers();
         e.preventDefault();
-        c;
         return;
       case "c":
       case "C":
@@ -4659,7 +4758,7 @@ async function deletePartThumbs() {
   }
 }
 
-// Create nav.png for current part from 1.png
+// Create nav.png for current part from selected item or first image
 async function createPartNav() {
   if (!CURRENT_KIT_FOLDER || !currentPart) {
     alert("Vui lòng chọn bộ phận trước!");
@@ -4669,17 +4768,13 @@ async function createPartNav() {
   const folderName = currentPart.part.folder;
   const itemNo = currentItem;
   const colorFolder = currentColor || "default";
+  const hasSelectedItem = itemNo !== null && itemNo !== -1;
 
-  if (itemNo === null || itemNo === -1) {
-    alert("Vui lòng chọn một Item (ảnh) để làm Nav!");
-    return;
-  }
+  const confirmMsg = hasSelectedItem
+    ? `Tạo Nav cho bộ phận "${folderName}" từ Item #${itemNo} (Màu: ${colorFolder})?`
+    : `Tạo Nav cho bộ phận "${folderName}" từ ảnh đầu tiên?`;
 
-  if (
-    !confirm(
-      `Tạo Nav cho bộ phận "${folderName}" từ Item #${itemNo} (Màu: ${colorFolder})?`,
-    )
-  ) {
+  if (!confirm(confirmMsg)) {
     return;
   }
 
@@ -4692,7 +4787,7 @@ async function createPartNav() {
       body: JSON.stringify({
         kit: CURRENT_KIT_FOLDER,
         folder: folderName,
-        item_number: itemNo,
+        item_number: hasSelectedItem ? itemNo : null,
         color: colorFolder,
       }),
     });
@@ -4714,6 +4809,49 @@ async function createPartNav() {
         navIconImg.src = `${KIT_PATH}${folderName}/${filename}?v=${imgVers}`;
         navIconImg.style.display = "block";
       }
+      currentPart.part.has_nav = true;
+    } else {
+      alert("❌ Lỗi: " + result.message);
+    }
+  } catch (error) {
+    hideGlobalLoading();
+    alert("❌ Lỗi kết nối: " + error.message);
+  }
+}
+
+// Auto-create nav.png for all parts in the current kit using each part's first image
+async function autoCreateNavs() {
+  if (!CURRENT_KIT_FOLDER) {
+    alert("Vui lòng chọn bộ sưu tập (Kit) trước!");
+    return;
+  }
+
+  if (
+    !confirm(
+      `Bạn có chắc muốn tạo Nav (lấy ảnh đầu tiên làm nav) cho toàn bộ các bộ phận trong "${CURRENT_KIT_FOLDER}"?`,
+    )
+  ) {
+    return;
+  }
+
+  showGlobalLoading("Đang tạo Nav cho toàn bộ bộ phận...");
+
+  try {
+    const response = await fetch("/api/auto_create_navs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        kit: CURRENT_KIT_FOLDER,
+      }),
+    });
+
+    const result = await response.json();
+    hideGlobalLoading();
+
+    if (result.success) {
+      alert(`✅ Hoàn tất!\n\n${result.message}`);
+      imgVers = Date.now();
+      await loadKitStructure(true);
     } else {
       alert("❌ Lỗi: " + result.message);
     }
