@@ -12,7 +12,7 @@ import mimetypes
 import base64
 import traceback
 from urllib.parse import urlparse, parse_qs
-from PIL import Image, ImageEnhance, ImageFile
+from PIL import Image, ImageEnhance, ImageFile, UnidentifiedImageError
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 import numpy as np
 from config import DATA_DIR, TRASH_DIR
@@ -49,6 +49,7 @@ def move_to_trash(path, kit_folder=None, part_folder=None):
         print(f"ERROR: Failed to move to trash: {e}")
 from delete_neka_part import delete_part
 from zip_neka_kit import zip_kit
+from image_check import scan_kit
 
 
 PORT = 8000
@@ -75,10 +76,41 @@ def sanitize_error(message):
     root = os.path.dirname(os.path.abspath(__file__))
     return message.replace(root, "[PROJECT_ROOT]").replace("\\", "/")
 
-def validate_id(id_str):
-    """Validates that a kit or folder name is safe."""
+def validate_id(id_str, allow_space=False):
+    """Validates that a kit or folder name is safe. Tên bộ (kit) được phép có khoảng trắng."""
     if not id_str: return False
-    return bool(re.match(r"^[a-zA-Z0-9_\-\.\/]+$", str(id_str)))
+    pattern = r"^[a-zA-Z0-9_\-\.\/ ]+$" if allow_space else r"^[a-zA-Z0-9_\-\.\/]+$"
+    return bool(re.match(pattern, str(id_str)))
+
+PART_FOLDER_PATTERN = re.compile(r"^\d+-\d+(?:-.*)?$")
+
+def find_nested_kits(path):
+    """Trả về các thư mục con chứa bộ phận X-Y (khi bộ thật nằm sâu thêm một cấp)."""
+    nested = []
+    for name in sorted(os.listdir(path), key=natural_sort_key):
+        sub_path = os.path.join(path, name)
+        if not os.path.isdir(sub_path): continue
+        try:
+            entries = os.listdir(sub_path)
+        except OSError:
+            continue
+        if any(PART_FOLDER_PATTERN.match(e) and os.path.isdir(os.path.join(sub_path, e)) for e in entries):
+            nested.append(name)
+    return nested
+
+def describe_thumb_error(source_path, error):
+    """Lý do dễ hiểu khi không tạo được thumb từ một ảnh."""
+    if isinstance(error, PermissionError):
+        return "Không có quyền đọc ảnh hoặc ghi thumb"
+    if isinstance(error, UnidentifiedImageError):
+        try:
+            if os.path.getsize(source_path) == 0: return "File ảnh rỗng (0 byte)"
+        except OSError:
+            pass
+        return "File hỏng hoặc không phải ảnh"
+    if isinstance(error, OSError) and error.strerror:
+        return error.strerror
+    return f"{type(error).__name__}: {error}"
 
 def get_local_ip():
     """Gets the local IP address of the machine."""
@@ -118,7 +150,7 @@ class KitHandler(http.server.SimpleHTTPRequestHandler):
             query = parse_qs(parsed_path.query)
             kit_folder = query.get('kit', [None])[0]
             if kit_folder:
-                if not validate_id(kit_folder):
+                if not validate_id(kit_folder, allow_space=True):
                     self.send_api_response(False, "Invalid kit name")
                     return
                 self.handle_zip_kit({"kit": kit_folder})
@@ -251,69 +283,28 @@ class KitHandler(http.server.SimpleHTTPRequestHandler):
             self.send_error(404, "Unknown API endpoint")
 
     def handle_check_corrupted_images(self, data):
+        """Báo kit đang dùng đuôi ảnh nào và liệt kê từng ảnh lỗi (chỉ đọc, không sửa file)."""
         kit_folder = data.get('kit')
         if not kit_folder:
             self.send_api_response(False, "Missing kit parameter")
             return
-            
+
         try:
             kit_path = safe_join(DATA_DIR, kit_folder)
-            if not os.path.exists(kit_path):
+            if not os.path.isdir(kit_path):
                 self.send_api_response(False, "Kit not found")
                 return
-                
-            corrupted_files = []
-            import struct
-            for root, dirs, files in os.walk(kit_path):
-                for f in files:
-                    if f.lower().endswith('.png'):
-                        full_path = os.path.join(root, f)
-                        rel_path = os.path.relpath(full_path, kit_path).replace('\\', '/')
-                        
-                        try:
-                            with open(full_path, 'rb') as pf:
-                                pf.seek(0, 2)
-                                file_size = pf.tell()
-                                if file_size < 12: continue
-                                
-                                pf.seek(0)
-                                signature = pf.read(8)
-                                if signature != b'\x89PNG\r\n\x1a\n': continue
-                                
-                                pos = 8
-                                is_corrupted = False
-                                while pos < file_size:
-                                    pf.seek(pos)
-                                    lb = pf.read(4)
-                                    if len(lb) < 4: break
-                                    l = struct.unpack('>I', lb)[0]
-                                    ct = pf.read(4).decode('ascii', errors='ignore')
-                                    pos += 8 + l + 4
-                                    if ct == 'IEND':
-                                        remaining = file_size - pos
-                                        if remaining > 0:
-                                            is_corrupted = True
-                                        break
-                                
-                                if is_corrupted:
-                                    corrupted_files.append(rel_path)
-                        except Exception as e:
-                            pass
-                            
+
+            report = scan_kit(kit_path)
+            report["success"] = True
+            report["corrupted_files"] = [i["file"] for i in report["issues"]]
+            body = json.dumps(report, ensure_ascii=False).encode('utf-8')
             self.send_response(200)
             self.send_header('Content-type', 'application/json')
             self.end_headers()
-            response = json.dumps({
-                "success": True,
-                "corrupted_files": corrupted_files
-            })
-            self.wfile.write(response.encode('utf-8'))
+            self.wfile.write(body)
         except Exception as e:
             self.send_api_response(False, f"Server Error: {str(e)}")
-
-   
-
-
 
     def handle_get_kits_list(self, data):
         try:
@@ -446,8 +437,8 @@ class KitHandler(http.server.SimpleHTTPRequestHandler):
                 has_nav = False
                 item_indices = []
                 image_indices = [] # Indices of N.png in main folder
-                thumb_pattern = re.compile(r"^thumb_(\d+)\.(png|webp)$", re.IGNORECASE)
-                image_pattern = re.compile(r"^(\d+)\.(png|webp)$", re.IGNORECASE)
+                thumb_pattern = re.compile(r"^thumb_(\d+)\.(png|webp|jpe?g)$", re.IGNORECASE)
+                image_pattern = re.compile(r"^(\d+)\.(png|webp|jpe?g)$", re.IGNORECASE)
                 nav_pattern = re.compile(r"^nav\.(png|webp|jpg|jpeg|gif)$", re.IGNORECASE)
                 colors = []
                 try:
@@ -468,7 +459,7 @@ class KitHandler(http.server.SimpleHTTPRequestHandler):
                 # (needed when root has no images/thumbs but color folders do)
                 color_max_items = 0
                 if colors and not image_indices:
-                    color_img_pattern = re.compile(r"^(\d+)\.(png|webp)$")
+                    color_img_pattern = re.compile(r"^(\d+)\.(png|webp|jpe?g)$", re.IGNORECASE)
                     for color_sub in colors:
                         color_sub_path = os.path.join(entry_path, color_sub)
                         try:
@@ -1046,7 +1037,7 @@ class KitHandler(http.server.SimpleHTTPRequestHandler):
 
     def handle_auto_create_navs(self, data):
         kit_folder = data.get('kit')
-        if not kit_folder or not validate_id(kit_folder):
+        if not kit_folder or not validate_id(kit_folder, allow_space=True):
             return self.send_api_response(False, "Invalid kit parameter")
 
         kit_path = safe_join(DATA_DIR, kit_folder)
@@ -2662,7 +2653,7 @@ class KitHandler(http.server.SimpleHTTPRequestHandler):
         if not kit_folder:
             self.send_api_response(False, "Missing kit parameter")
             return
-        if not validate_id(kit_folder):
+        if not validate_id(kit_folder, allow_space=True):
             self.send_api_response(False, "Invalid kit name")
             return
         try:
@@ -2870,7 +2861,7 @@ class KitHandler(http.server.SimpleHTTPRequestHandler):
 
     def handle_auto_create_thumbs(self, data):
         kit_folder = data.get('kit')
-        if not kit_folder or not validate_id(kit_folder):
+        if not kit_folder or not validate_id(kit_folder, allow_space=True):
             return self.send_api_response(False, "Invalid kit parameter")
         
         kit_path = safe_join(DATA_DIR, kit_folder)
@@ -2882,6 +2873,7 @@ class KitHandler(http.server.SimpleHTTPRequestHandler):
             "total_images": 0,
             "created_thumbs": 0,
             "skipped_thumbs": 0,
+            "failed": [],  # [{"file": "X-Y/mau/1.png", "reason": "..."}]
             "details": []
         }
         
@@ -2899,8 +2891,15 @@ class KitHandler(http.server.SimpleHTTPRequestHandler):
         else:
             # Scan all folders X-Y
             for entry in sorted(os.listdir(kit_path), key=natural_sort_key):
-                if re.match(r"^\d+-\d+(?:-.*)?$", entry) and os.path.isdir(os.path.join(kit_path, entry)):
+                if PART_FOLDER_PATTERN.match(entry) and os.path.isdir(os.path.join(kit_path, entry)):
                     folders_to_scan.append(entry)
+
+            if not folders_to_scan:
+                message = f"'{kit_folder}' không có bộ phận X-Y nào nằm trực tiếp bên trong nên không tạo được thumb."
+                nested = find_nested_kits(kit_path)
+                if nested:
+                    message += f" Bộ thật nằm trong thư mục con: {', '.join(nested)}."
+                return self.send_api_response(False, message)
         
         for entry in folders_to_scan:
             entry_path = os.path.join(kit_path, entry)
@@ -2917,8 +2916,9 @@ class KitHandler(http.server.SimpleHTTPRequestHandler):
                     [d for d in dirs if not d.startswith('.') and d not in ('items_merged', 'cache_blobs')],
                     key=natural_sort_key
                 )
-                for filename in sorted(files, key=natural_sort_key):
-                    match = re.match(r"^(\d+)\.(png|webp)$", filename, re.IGNORECASE)
+                # JPG xếp sau để PNG/WebP vẫn được ưu tiên khi trùng số
+                for filename in sorted(files, key=lambda f: (f.lower().endswith(('.jpg', '.jpeg')), natural_sort_key(f))):
+                    match = re.match(r"^(\d+)\.(png|webp|jpe?g)$", filename, re.IGNORECASE)
                     if match:
                         num = match.group(1)
                         if num not in found_images:
@@ -2932,8 +2932,9 @@ class KitHandler(http.server.SimpleHTTPRequestHandler):
                 
                 results["total_images"] += 1
 
-                # Skip if thumbnail already exists (unless overwrite=True)
-                if not overwrite and (os.path.exists(thumb_path) or os.path.exists(thumb_webp_path)):
+                # Skip if thumbnail already exists (unless overwrite=True). Thumb rỗng 0 byte coi như chưa có.
+                has_thumb = any(os.path.exists(p) and os.path.getsize(p) > 0 for p in (thumb_path, thumb_webp_path))
+                if not overwrite and has_thumb:
                     folder_skipped += 1
                     results["skipped_thumbs"] += 1
                     continue
@@ -2941,12 +2942,18 @@ class KitHandler(http.server.SimpleHTTPRequestHandler):
                 # Create thumbnail
                 try:
                     with Image.open(source_path) as img:
+                        if img.mode in ('CMYK', 'YCbCr'):
+                            img = img.convert('RGB')  # PNG không lưu được hai hệ màu này (hay gặp ở JPG)
                         img = img.resize((200, 200), Image.LANCZOS)
                         img.save(thumb_path)
                     folder_created += 1
                     results["created_thumbs"] += 1
                 except Exception as e:
                     print(f"Error creating thumb for {source_path}: {e}")
+                    results["failed"].append({
+                        "file": os.path.relpath(source_path, kit_path).replace("\\", "/"),
+                        "reason": describe_thumb_error(source_path, e)
+                    })
             
             if folder_created > 0 or folder_skipped > 0:
                 results["details"].append({
@@ -2956,12 +2963,12 @@ class KitHandler(http.server.SimpleHTTPRequestHandler):
                 })
         
         return self.send_api_response(True, 
-            f"Đã tạo {results['created_thumbs']} thumbnail, bỏ qua {results['skipped_thumbs']} (đã có sẵn)",
+            f"Đã tạo {results['created_thumbs']} thumbnail, bỏ qua {results['skipped_thumbs']} (đã có sẵn), lỗi {len(results['failed'])}",
             {"stats": results})
 
     def handle_delete_all_thumbs(self, data):
         kit_folder = data.get('kit')
-        if not kit_folder or not validate_id(kit_folder):
+        if not kit_folder or not validate_id(kit_folder, allow_space=True):
             return self.send_api_response(False, "Invalid kit parameter")
         
         kit_path = safe_join(DATA_DIR, kit_folder)

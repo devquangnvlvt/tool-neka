@@ -35,6 +35,7 @@
 | `zip_neka_kit.py` | Module/CLI đóng gói thư mục kit thành file `<kit>.zip` trong `DATA_DIR`. |
 | `generate_kits_list.py` | Script CLI quét `folder.json` và `DATA_DIR` để xuất file `kits.json` (hiện tại `app_server.py` đã quét động qua `/api/get_kits_list`). |
 | `check_missing_thumbnails.py` | Script CLI kiểm tra các thư mục thiếu `thumb_*.png` và lưu báo cáo `missing_thumbnails_report.json`. |
+| `image_check.py` | Module kiểm tra ảnh lỗi và thống kê đuôi ảnh của kit, đọc file song song. Dùng bởi `/api/check_corrupted_images`. |
 | `requirements.txt` | Danh sách thư viện Python cần thiết (`selenium`, `webdriver-manager`, `requests`, `Pillow`, `numpy`). |
 
 ### 2.2. Cấu trúc dữ liệu một Kit trong `DATA_DIR`
@@ -61,7 +62,7 @@ Server chạy đa luồng (`ThreadedHTTPServer`) tại `http://localhost:8000`.
 
 ### 3.1. Cơ chế Bảo mật & Tiện ích cốt lõi
 - `safe_join(base, *paths)`: Chuẩn hóa đường dẫn và kiểm tra chống Path Traversal (`ValueError` nếu thoát ra ngoài `base`).
-- `validate_id(id_str)`: Chỉ cho phép ký tự `a-zA-Z0-9_-\./`.
+- `validate_id(id_str, allow_space=False)`: Chỉ cho phép ký tự `a-zA-Z0-9_-\./`; tên bộ (kit) gọi với `allow_space=True` để nhận cả khoảng trắng.
 - `sanitize_error(message)`: Thay đường dẫn tuyệt đối của project thành `[PROJECT_ROOT]` trước khi trả lỗi về client.
 - `move_to_trash(path, kit_folder, part_folder)`: **Không xóa vĩnh viễn** mà di chuyển file/thư mục vào `TRASH_DIR` với tên dạng `<YYYYMMDD-HHMMSS>_<kit>_<part>_<basename>`.
 - `natural_sort_key(s)`: Sắp xếp tự nhiên theo số (ví dụ `2.png` đứng trước `10.png`).
@@ -107,7 +108,7 @@ Server chạy đa luồng (`ThreadedHTTPServer`) tại `http://localhost:8000`.
 
 #### D. Quản lý Thumbnail & Nav
 - `POST /api/create_thumb`: Tạo `thumb_<N>.png` (resize 200x200 LANCZOS) từ một file ảnh nguồn.
-- `POST /api/auto_create_thumbs`: Quét toàn bộ kit (hoặc một `folder` chỉ định), lấy ảnh `N.png`/`N.webp` đầu tiên tìm thấy (ưu tiên root, rồi đến subfolder màu), chuẩn hóa về `1436x1902` rồi resize `200x200` lưu thành `thumb_<N>.png`.
+- `POST /api/auto_create_thumbs`: Quét toàn bộ kit (hoặc một `folder` chỉ định), lấy ảnh `N.png`/`N.webp`/`N.jpg` đầu tiên tìm thấy (ưu tiên root, rồi đến subfolder màu), chuẩn hóa về `1436x1902` rồi resize `200x200` lưu thành `thumb_<N>.png`. Thumb rỗng 0 byte được tạo lại. Ảnh không tạo được nằm trong `stats.failed` kèm lý do; kit không có thư mục `X-Y` trực tiếp thì trả lỗi và gợi ý thư mục con chứa bộ thật.
 - `POST /api/delete_all_thumbs`: Xóa toàn bộ file `thumb_<N>.png/webp` trong toàn kit hoặc một `folder` chỉ định.
 - `POST /api/crop_batch_thumbs`: Cắt ảnh theo vùng `(x, y, width, height)` và resize `200x200` để tạo `thumb_<N>.png` hàng loạt cho tất cả ảnh trong một thư mục màu (hoặc chỉ 1 `item_no`).
 - `POST /api/create_nav`: Tạo `nav.png` (hoặc `nav.webp`) cho bộ phận từ `thumb_<item_number>.png` (ưu tiên) hoặc ảnh gốc `<item_number>` hoặc fallback sang `1.png`.
@@ -130,7 +131,7 @@ Server chạy đa luồng (`ThreadedHTTPServer`) tại `http://localhost:8000`.
 
 #### G. Kiểm tra & Rà soát lỗi (Diagnostics)
 - `POST /api/check_missing_thumbnails`: Quét toàn bộ kit (hoặc 1 kit cụ thể) để tìm các thư mục `X-Y` chưa có file `thumb_*.png`.
-- `POST /api/check_corrupted_images`: Quét toàn bộ file `.png` trong kit, kiểm tra cấu trúc chunk PNG (`IEND` chunk) để phát hiện file bị dư byte/lỗi cấu trúc sau `IEND`.
+- `POST /api/check_corrupted_images`: Gọi `scan_kit()` trong `image_check.py` (chỉ đọc file). Trả về đuôi ảnh kit đang dùng (`formats` cho `main`/`thumb`/`nav`, `main_ext`), ảnh dùng đuôi khác đuôi chính (`odd_files`) và từng ảnh lỗi kèm vị trí + lý do (`issues`): sai đuôi so với nội dung thật, PNG/JPG/WebP bị cắt cụt, dư byte ở cuối, PNG sai CRC, file rỗng. Kết quả được nhớ theo dung lượng + ngày sửa file.
 - `POST /api/check_invalid_filenames`: Quét các thư mục `X-Y`, báo lỗi nếu file ảnh không đúng chuẩn `n.ext` (trong root hoặc màu con), `thumb_n.ext` (trong root), hoặc `nav.png`/`nav.webp`.
 
 ---
@@ -186,7 +187,7 @@ Server chạy đa luồng (`ThreadedHTTPServer`) tại `http://localhost:8000`.
 - **Cảnh báo tự động**:
   - Trùng thứ tự `X`, thiếu liên tục `X` hoặc `Y`.
   - Thiếu ảnh trong dãy số (`missing_images`), thiếu ảnh trong thư mục màu (`color_gaps`), thiếu `nav.png`/`nav.webp` (`has_nav`), thiếu `thumb_*` (`missing_thumbs`), mã màu sai định dạng HEX (`invalid_colors`), trùng mã màu trong bộ phận (`duplicate_colors`) hiển thị tại `#structure-warnings`, `#part-thumbnail-warning` và `#color-grid`.
-  - Kiểm tra thumbnail bị thiếu (`/api/check_missing_thumbnails`), ảnh PNG lỗi chunk (`/api/check_corrupted_images`), tên file sai chuẩn (`/api/check_invalid_filenames`).
+  - Kiểm tra thumbnail bị thiếu (`/api/check_missing_thumbnails`), đuôi ảnh đang dùng và ảnh lỗi (`/api/check_corrupted_images`, hiển thị tại `#image-check-panel`), tên file sai chuẩn (`/api/check_invalid_filenames`).
   - Hiển thị danh sách bộ phận có layer tách (`#separated-layers-info`) và click để nhảy nhanh tới bộ phận đó.
 
 #### C. Khu vực Chọn Bộ phận (`#part-navigation-area` — Focus `1`)
@@ -229,7 +230,7 @@ Server chạy đa luồng (`ThreadedHTTPServer`) tại `http://localhost:8000`.
 | :--- | :--- | :--- | :--- |
 | `1` / `2` / `3` | Chuyển vùng focus: Bộ phận / Item / Màu | `Z` | Random nhân vật |
 | `Arrow Keys` | Di chuyển chọn Bộ phận / Item / Màu theo vùng focus | `X` | Reset nhân vật |
-| `F2` | Đổi tên bộ phận (hoặc màu nếu đang focus vùng màu) | `C` | Tạo thumbnail toàn bộ kit |
+| `F2` | Đổi tên bộ phận (hoặc màu nếu đang focus vùng màu) | `C` | Tạo thumbnail toàn bộ kit (chạy ở mọi vùng focus) |
 | `D` | Tick/bỏ tick checkbox màu đang active | `V` | Xóa thumbnail toàn bộ kit |
 | `F` | Xóa các màu đã chọn | `Q` | Fix toàn bộ mã màu của bộ phận |
 | `R` | Xóa các màu **không** chọn | `W` | Sắp xếp lại tên ảnh `1->n` |

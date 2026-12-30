@@ -13,6 +13,7 @@ let currentColorIndex = 0;
 let lastColorIndex = null; // Mốc chọn màu gần nhất (chuột trái)
 let characterLayers = {};
 let imgVers = Date.now();
+const IMAGE_EXTS = ["png", "webp", "jpg", "jpeg"]; // Thứ tự thử khi tải ảnh
 let showColorThumb = false; // Toggle: hiển thị thumb theo màu
 let partSortType = "y"; // 'x' or 'y'
 let currentZFilter = "all"; // 'all', '1', '2'
@@ -492,8 +493,32 @@ async function checkMissingThumbnailsForKit(kitFolder) {
   }
 }
 
-// Check for corrupted images of a specific kit
+const MAX_IMAGE_ISSUE_ROWS = 500;
+
+function escapeHtml(text) {
+  const map = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+  return String(text).replace(/[&<>"']/g, (c) => map[c]);
+}
+
+// "PNG (2.873), WEBP (4)" - đuôi dùng nhiều nhất đứng trước
+function describeFormats(counts) {
+  return Object.entries(counts || {})
+    .sort((a, b) => b[1] - a[1])
+    .map(([ext, n]) => `<strong>${ext.toUpperCase()}</strong> (${n.toLocaleString("vi-VN")})`)
+    .join(", ");
+}
+
+// Kiểm tra ảnh của kit: đang dùng đuôi nào, file nào lỗi và nằm ở đâu
 async function checkCorruptedImagesForKit(kitFolder) {
+  const panel = document.getElementById("image-check-panel");
+  if (!panel) return;
+  if (panel.dataset.kit !== kitFolder) {
+    panel.dataset.kit = kitFolder;
+    panel.className = "image-check-panel";
+    panel.textContent = "🖼️ Đang kiểm tra ảnh...";
+    panel.style.display = "block";
+  }
+
   try {
     const response = await fetch("/api/check_corrupted_images", {
       method: "POST",
@@ -501,59 +526,89 @@ async function checkCorruptedImagesForKit(kitFolder) {
       body: JSON.stringify({ kit: kitFolder }),
     });
     const result = await response.json();
-
-    if (result.success && result.corrupted_files.length > 0) {
-      const files = result.corrupted_files;
-
-      const notificationHTML = `
-        <div id="corrupted-warning-box-kit" style="
-          background: linear-gradient(135deg, #f8d7da 0%, #f5c6cb 100%);
-          border-left: 5px solid #dc3545;
-          border-radius: 8px;
-          padding: 12px;
-          margin-bottom: 10px;
-          box-shadow: 0 2px 8px rgba(220, 53, 69, 0.3);
-          font-family: Arial, sans-serif;
-          font-size: 12px;
-        ">
-          <div style="font-weight: bold; color: #721c24; margin-bottom: 8px; display: flex; align-items: center; gap: 8px;">
-            <span style="font-size: 16px;">🚨</span>
-            <strong>${kitFolder}</strong> - Phát hiện ${files.length} ảnh bị lỗi cấu trúc
-          </div>
-          <div style="color: #721c24; max-height: 100px; overflow-y: auto; background: rgba(255,255,255,0.5); padding: 8px; border-radius: 4px;">
-            <strong>Ảnh bị lỗi:</strong><br> ${files.slice(0, 10).join("<br>")}${files.length > 10 ? `<br>... +${files.length - 10} file khác` : ''}
-          </div>
-        </div>
-      `;
-
-      let warningsDiv = document.getElementById("corrupted-warnings");
-      if (!warningsDiv) {
-        warningsDiv = document.createElement("div");
-        warningsDiv.id = "corrupted-warnings";
-        const partThumbWarnings = document.getElementById("part-thumbnail-warning");
-        if (partThumbWarnings) {
-          partThumbWarnings.parentNode.insertBefore(warningsDiv, partThumbWarnings.nextSibling);
-        } else {
-          const container = document.querySelector('.container-full');
-          if (container) {
-            container.insertBefore(warningsDiv, container.firstChild);
-          }
-        }
-      }
-      warningsDiv.innerHTML = notificationHTML;
-      warningsDiv.style.display = 'block';
-
-      console.warn(`🚨 Kit "${kitFolder}" - Phát hiện ${files.length} ảnh bị lỗi cấu trúc`);
-    } else {
-      const warningsDiv = document.getElementById("corrupted-warnings");
-      if (warningsDiv) {
-        warningsDiv.innerHTML = '';
-        warningsDiv.style.display = 'none';
-      }
-    }
+    if (kitFolder !== CURRENT_KIT_FOLDER) return; // Đã chuyển sang kit khác
+    if (!result.success) throw new Error(result.message);
+    renderImageCheckPanel(panel, result);
   } catch (error) {
-    console.error("Error checking corrupted images for kit:", error);
+    if (kitFolder !== CURRENT_KIT_FOLDER) return;
+    console.error("Error checking images for kit:", error);
+    panel.className = "image-check-panel has-issues";
+    panel.textContent = `🖼️ Không kiểm tra được ảnh: ${error.message}`;
   }
+}
+
+function renderImageCheckPanel(panel, result) {
+  const { formats, issues, odd_files: oddFiles, main_ext: mainExt } = result;
+  const wasOpen = !!panel.querySelector("details.image-issues[open]");
+
+  const summary = [
+    `🖼️ Đuôi ảnh: ${describeFormats(formats.main) || "chưa có ảnh"}`,
+    describeFormats(formats.thumb) && `Thumb: ${describeFormats(formats.thumb)}`,
+    describeFormats(formats.nav) && `Nav: ${describeFormats(formats.nav)}`,
+    issues.length > 0
+      ? `<span class="image-check-bad">🚨 ${issues.length} ảnh lỗi</span>`
+      : `<span class="image-check-ok">✅ Không có ảnh lỗi</span>`,
+  ].filter(Boolean);
+  let html = `<div class="image-check-summary">${summary.map((t) => `<span>${t}</span>`).join("")}</div>`;
+
+  if (oddFiles.length > 0) {
+    const count = oddFiles.reduce((sum, g) => sum + g.files.length, 0);
+    html += `
+      <details class="image-odd">
+        <summary>⚠️ Bộ này dùng lẫn nhiều đuôi: ${count} ảnh không phải .${escapeHtml(mainExt)}</summary>
+        <div class="image-check-list">
+          ${oddFiles.map((g) => `<div><strong>${escapeHtml(g.folder)}</strong>: ${escapeHtml(g.files.join(", "))}</div>`).join("")}
+        </div>
+      </details>`;
+  }
+
+  if (issues.length > 0) {
+    const rows = issues.slice(0, MAX_IMAGE_ISSUE_ROWS).map((issue) => {
+      const url = `${KIT_PATH}${issue.file.split("/").map(encodeURIComponent).join("/")}?v=${imgVers}`;
+      const openBtn = issue.part
+        ? `<button class="btn btn-blue btn-tiny" data-part="${escapeHtml(issue.part)}" data-color="${escapeHtml(issue.color || "default")}">Mở</button>`
+        : "";
+      return `
+        <tr>
+          <td><img src="${url}" loading="lazy" alt="" title="Ảnh trình duyệt đang hiển thị"></td>
+          <td>${escapeHtml(issue.part || "-")}</td>
+          <td>${escapeHtml(issue.color || "-")}</td>
+          <td><strong>${escapeHtml(issue.name)}</strong></td>
+          <td>${issue.reasons.map(escapeHtml).join("<br>")}</td>
+          <td>${openBtn}</td>
+        </tr>`;
+    });
+    const hidden = issues.length - rows.length;
+    html += `
+      <details class="image-issues" ${wasOpen || issues.length <= 20 ? "open" : ""}>
+        <summary>Chi tiết ${issues.length} ảnh lỗi</summary>
+        <div class="image-check-list">
+          <table>
+            <thead><tr><th>Ảnh</th><th>Bộ phận</th><th>Màu</th><th>File</th><th>Lỗi</th><th></th></tr></thead>
+            <tbody>${rows.join("")}</tbody>
+          </table>
+          ${hidden > 0 ? `<div>... và ${hidden} ảnh lỗi khác.</div>` : ""}
+        </div>
+      </details>`;
+  }
+
+  panel.className = `image-check-panel${issues.length > 0 ? " has-issues" : ""}`;
+  panel.innerHTML = html;
+  panel.style.display = "block";
+  panel.querySelectorAll("button[data-part]").forEach((btn) => {
+    btn.onclick = () => openImageIssue(btn.dataset.part, btn.dataset.color);
+  });
+}
+
+// Chọn bộ phận chứa ảnh lỗi và mở danh sách file của đúng thư mục màu đó
+function openImageIssue(folder, color) {
+  const index = (kitStructure || []).findIndex((p) => p.folder === folder);
+  if (index === -1) {
+    alert(`Không tìm thấy bộ phận ${folder}.`);
+    return;
+  }
+  selectPart(index, kitStructure[index]);
+  showFolderFiles(color);
 }
 
 // Check for invalid image filenames (not matching n.png / thumb_n.png) in a kit
@@ -1231,7 +1286,7 @@ function initializeApp(preserveSelection = false) {
       tryNext();
     };
 
-    tryLoadNav(img, navBase, ["png", "webp"]);
+    tryLoadNav(img, navBase, IMAGE_EXTS);
     img.alt = part.folder;
     img.loading = "lazy";
 
@@ -1663,11 +1718,11 @@ async function loadItems(part) {
     };
 
     if (showColorThumb && colorItemPathBase) {
-      tryLoadImage(img, colorItemPathBase, ["png", "webp"], () => {
-        tryLoadImage(img, thumbPathBase, ["png", "webp"]);
+      tryLoadImage(img, colorItemPathBase, IMAGE_EXTS, () => {
+        tryLoadImage(img, thumbPathBase, IMAGE_EXTS);
       });
     } else {
-      tryLoadImage(img, thumbPathBase, ["png", "webp"]);
+      tryLoadImage(img, thumbPathBase, IMAGE_EXTS);
     }
 
     img.loading = "lazy";
@@ -2639,8 +2694,8 @@ async function renderCharacter() {
     }
 
     try {
-      // Thử tải .png trước, nếu lỗi thử .webp
-      return await loadImageWithFallback(imagePathBase, ["png", "webp"]);
+      // Thử lần lượt từng đuôi ảnh cho tới khi tải được
+      return await loadImageWithFallback(imagePathBase, IMAGE_EXTS);
     } catch (error) {
       console.error(`Failed to load: ${imagePathBase}`);
       return null;
@@ -4328,6 +4383,13 @@ window.addEventListener("keydown", (e) => {
     return;
   }
 
+  // C: tạo thumb toàn bộ kit, chạy ở mọi vùng focus (bỏ qua Ctrl+C để vẫn copy được)
+  if (e.key.toLowerCase() === "c" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault();
+    autoCreateThumbs();
+    return;
+  }
+
   if (!currentPart) return;
 
   // F2 Shortcut for Rename
@@ -4455,11 +4517,6 @@ window.addEventListener("keydown", (e) => {
         resetAllLayers();
         e.preventDefault();
         return;
-      case "c":
-      case "C":
-        autoCreateThumbs();
-        e.preventDefault();
-        return;
       case "v":
       case "V":
         deleteAllThumbs();
@@ -4546,6 +4603,21 @@ function setFocusArea(area) {
 }
 
 // Auto Create Thumbs
+const MAX_THUMB_FAILURES_SHOWN = 15;
+
+// Liệt kê các ảnh không tạo được thumb kèm lý do (rỗng nếu không có ảnh lỗi)
+function describeThumbFailures(stats) {
+  const failed = stats.failed || [];
+  if (failed.length === 0) return "";
+  const lines = failed
+    .slice(0, MAX_THUMB_FAILURES_SHOWN)
+    .map((f) => `  ${f.file}: ${f.reason}`);
+  if (failed.length > lines.length) {
+    lines.push(`  ... và ${failed.length - lines.length} ảnh khác`);
+  }
+  return `⚠️ Không tạo được ${failed.length} thumb:\n${lines.join("\n")}\n\n`;
+}
+
 async function autoCreateThumbs() {
   if (!CURRENT_KIT_FOLDER) {
     alert("Vui lòng chọn kit trước!");
@@ -4580,10 +4652,12 @@ async function autoCreateThumbs() {
       message += `🖼️ Tổng ảnh: ${stats.total_images}\n`;
       message += `✨ Đã tạo: ${stats.created_thumbs} thumb\n`;
       message += `⏭️ Bỏ qua: ${stats.skipped_thumbs} thumb (đã có)\n\n`;
+      message += describeThumbFailures(stats);
 
-      if (stats.details.length > 0) {
+      const createdDetails = stats.details.filter((d) => d.created > 0);
+      if (createdDetails.length > 0) {
         message += `Chi tiết:\n`;
-        stats.details.forEach((d) => {
+        createdDetails.forEach((d) => {
           message += `  ${d.folder}: +${d.created} thumb\n`;
         });
       }
@@ -4705,7 +4779,7 @@ async function createPartThumbs() {
 
     if (result.success) {
       alert(
-        `✅ Hoàn tất!\n\n✨ Đã tạo thêm: ${result.stats.created_thumbs} thumb.`,
+        `✅ Hoàn tất!\n\n✨ Đã tạo thêm: ${result.stats.created_thumbs} thumb.\n\n${describeThumbFailures(result.stats)}`,
       );
       imgVers = Date.now(); // Cập nhật version để xóa cache ảnh
       loadItems(currentPart.part); // Refresh item grid
